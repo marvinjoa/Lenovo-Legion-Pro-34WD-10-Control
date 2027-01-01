@@ -1,8 +1,10 @@
 // From https://github.com/ondrejbohac/mac-dynamic-lighting (MIT, see LICENSE in this folder).
+// Changed for Legion Control: also finds the report that sets lamps individually.
 
 /// Report IDs of the LampArray feature reports this app uses, read from the HID report descriptor.
 struct LampArrayReports {
     let attributes: UInt8 // LampArrayAttributesReport (usage 0x02)
+    let multiUpdate: UInt8? // LampMultiUpdateReport (usage 0x50)
     let rangeUpdate: UInt8 // LampRangeUpdateReport (usage 0x60)
     let control: UInt8 // LampArrayControlReport (usage 0x70)
 
@@ -44,7 +46,7 @@ struct LampArrayReports {
                 localUsages = []
             case 0xC0: _ = collections.popLast()
             case 0xB0: // feature
-                for case let c? in collections where c.page == Self.page && [0x02, 0x60, 0x70].contains(c.usage) && ids[c.usage] == nil {
+                for case let c? in collections where c.page == Self.page && [0x02, 0x50, 0x60, 0x70].contains(c.usage) && ids[c.usage] == nil {
                     ids[c.usage] = reportID
                 }
                 localUsages = []
@@ -55,6 +57,7 @@ struct LampArrayReports {
 
         guard isLampArray, let a = ids[0x02], let r = ids[0x60], let c = ids[0x70] else { return nil }
         attributes = a
+        multiUpdate = ids[0x50]
         rangeUpdate = r
         control = c
     }

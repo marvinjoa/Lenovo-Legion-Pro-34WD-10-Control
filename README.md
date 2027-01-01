@@ -4,7 +4,8 @@ A menu bar app and command-line tool for controlling the **Lenovo Legion Pro 34W
 
 - Brightness, contrast, volume, gamma, color presets and RGB levels
 - HDR mode, game mode, dynamic contrast, aspect ratio and input
-- Rear light: built-in effects, any fixed color with its own brightness, or off
+- Rear light: built-in effects, any fixed color with its own brightness, Ambilight, or off
+- Ambilight follows the colors at the bottom edge of the screen, with adjustable area, speed and brightness
 - The keyboard's volume, mute and brightness keys control the monitor
 
 This is an unofficial project, not affiliated with Lenovo. Use it at your own risk.
@@ -29,6 +30,9 @@ Legion Control under System Settings > Privacy & Security > Accessibility. Each 
 remove the app from the list and add it again.
 
 The app sees all key presses in order to recognise the volume and brightness keys. It ignores and never stores the others.
+
+Ambilight needs Legion Control allowed under System Settings > Privacy & Security > Screen & System Audio Recording.
+It averages small pictures of the screen in memory and stores or sends nothing. It only works while the app is running.
 
 ## Command line
 

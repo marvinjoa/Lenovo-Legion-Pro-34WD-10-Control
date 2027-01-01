@@ -25,7 +25,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 P
-swiftc -O -parse-as-library -target arm64-apple-macos15.0 $shared Models.swift Keys.swift App.swift -o "$app/Contents/MacOS/LegionControl"
+swiftc -O -parse-as-library -target arm64-apple-macos15.0 $shared Ambilight.swift Models.swift Keys.swift App.swift -o "$app/Contents/MacOS/LegionControl"
 wait $cli
 codesign --force -s - "$app"
 mv -f .legionctl.new legionctl

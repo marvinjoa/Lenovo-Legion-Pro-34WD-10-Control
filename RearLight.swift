@@ -57,8 +57,17 @@ final class LampStrip {
     /// Takes the lamps over from the monitor and paints them one color.
     func paint(_ c: RGB) throws {
         let last = try lampCount() - 1
-        try set(reports.control, [0])
+        try takeControl()
         try set(reports.rangeUpdate, [1, 0, 0, UInt8(last & 0xFF), UInt8(last >> 8), c.red, c.green, c.blue, 0xFF])
+        usleep(20_000)  // the strip drops updates that follow each other faster than this
+    }
+
+    func takeControl() throws { try set(reports.control, [0]) }
+
+    /// Sets all 8 lamps, left to right, in one update. Call `takeControl` once before.
+    func paint(each colors: [RGB]) throws {
+        guard let report = reports.multiUpdate, colors.count == 8 else { throw DDCError("The rear light can't set single lamps.") }
+        try set(report, [8, 1] + (0..<8).flatMap { [UInt8($0), 0] } + colors.flatMap { [$0.red, $0.green, $0.blue, 0xFF] })
     }
 
     /// Hands the lamps back to the monitor's built-in effects.

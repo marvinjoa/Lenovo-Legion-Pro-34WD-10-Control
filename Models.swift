@@ -130,12 +130,14 @@ final class Monitor: ObservableObject {
     }
 }
 
-enum LightMode: String { case effect, color, off }
+enum LightMode: String { case effect, color, ambilight, off }
 
 struct LightState: Equatable {
     var mode = LightMode.effect
     var color = RGB.white
     var flashColor = RGB.white
+    var ambiArea = 25, ambiSpeed = 25, ambiBrightness = 100
+    var ambilight: AmbilightSettings { .init(area: ambiArea, speed: ambiSpeed, brightness: ambiBrightness) }
     var colorBrightness = 100
     var effect = LightEffect.starrySky
     var speed = 2
@@ -148,7 +150,10 @@ final class RearLight: ObservableObject {
     @Published private(set) var state: LightState
     @Published private(set) var message: String?
     @Published private(set) var ready = false
+    @Published private(set) var ambilightProblem: String?
+    @Published private(set) var needsScreenAccess = false
 
+    private let ambilight = Ambilight()
     private let queue = DispatchQueue(label: "legion.light", qos: .userInitiated)
     private var applied: LightState?      // queue only
     private var sending = false           // main only
@@ -168,7 +173,12 @@ final class RearLight: ObservableObject {
             s.brightness = min(max(d.integer(forKey: "lightBrightness"), 0), 100)
             effectKnown = true
         }
+        func percent(_ key: String, _ standard: Int, from: Int) -> Int { min(max(d.object(forKey: key) as? Int ?? standard, from), 100) }
+        s.ambiArea = percent("ambilightArea", 25, from: 5)
+        s.ambiSpeed = percent("ambilightSpeed", 25, from: 1)
+        s.ambiBrightness = percent("ambilightBrightness", 100, from: 0)
         state = s
+        ambilight.report = { [weak self] m in DispatchQueue.main.async { self?.ambilightProblem = m } }
     }
 
     private func save() {
@@ -177,6 +187,9 @@ final class RearLight: ObservableObject {
         d.set(s.color.code, forKey: "lightColor")
         d.set(s.flashColor.code, forKey: "lightFlashColor")
         d.set(s.colorBrightness, forKey: "lightColorBrightness")
+        d.set(s.ambiArea, forKey: "ambilightArea")
+        d.set(s.ambiSpeed, forKey: "ambilightSpeed")
+        d.set(s.ambiBrightness, forKey: "ambilightBrightness")
         guard effectKnown else { return }
         d.set(s.effect.rawValue, forKey: "lightEffect")
         d.set(s.speed, forKey: "lightSpeed")
@@ -200,7 +213,10 @@ final class RearLight: ObservableObject {
                         self.state.brightness = min(r.brightness, 100)
                         self.effectKnown = true
                         self.save()
-                    } else if r.effect == nil { self.state.mode = .off }
+                    } else if r.effect == nil {
+                        self.state.mode = .off
+                        self.queue.async { self.ambilight.stop(); self.applied = nil }
+                    }
                     self.ready = true
                     self.message = nil
                 case .failure(let e): self.ready = false; self.message = "\(e)"
@@ -217,6 +233,7 @@ final class RearLight: ObservableObject {
            let same = s.effect.speeds.first(where: { $0.0 == name }) { s.speed = same.1 }
         if !s.effect.speeds.contains(where: { $0.1 == s.speed }) { s.speed = s.effect.speeds[s.effect.speeds.count / 2].1 }
         guard s != state else { return }
+        if s.mode == .ambilight, state.mode != .ambilight, !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
         state = s
         edit += 1
         if ready { effectKnown = true }
@@ -230,6 +247,24 @@ final class RearLight: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
             self.queue.async { self.applied = nil }
             if !self.sending && self.state.mode != .effect { self.send() }
+        }
+    }
+
+    /// Starts Ambilight if it is chosen but not running: after launch, or once access was given.
+    func resumeAmbilight() {
+        guard state.mode == .ambilight, !sending, !ambilight.isRunning else { return }
+        send()
+    }
+
+    /// Stops reading the screen while the display sleeps; `restore` starts it again.
+    func pause() { queue.async { self.ambilight.stop(); self.applied = nil } }
+
+    /// Ambilight needs the app, so don't leave its last colors behind when quitting.
+    func shutDown() {
+        queue.sync {
+            guard ambilight.isRunning else { return }
+            ambilight.stop()
+            try? LampStrip().paint(RGB(code: 0))
         }
     }
 
@@ -248,6 +283,17 @@ final class RearLight: ObservableObject {
     }
 
     private func apply(_ s: LightState) throws {
+        if s.mode == .ambilight {
+            if ambilight.isRunning { return ambilight.update(s.ambilight) }
+            let allowed = CGPreflightScreenCaptureAccess()
+            DispatchQueue.main.async { self.needsScreenAccess = !allowed; self.ambilightProblem = nil }
+            guard allowed else { return }
+            let d = try DDC(vendor: legionVendor, product: legionProduct)
+            try LampStrip.whenAwake(d, wake: (s.effect, s.speed, s.brightness)) { try $0.takeControl() }
+            return ambilight.start(s.ambilight)
+        }
+        ambilight.stop()
+        DispatchQueue.main.async { self.needsScreenAccess = false; self.ambilightProblem = nil }
         let d = try DDC(vendor: legionVendor, product: legionProduct)
         switch s.mode {
         case .color:
@@ -255,6 +301,7 @@ final class RearLight: ObservableObject {
         case .off:
             if let strip = try? LampStrip() { try strip.paint(RGB(red: 0, green: 0, blue: 0)) }
             else if try d.lightEffect().effect != nil { _ = try LampStrip() }  // on but unreachable: report it
+        case .ambilight: break  // handled above
         case .effect:
             if let a = applied, a.mode == .effect, a.effect == s.effect, a.speed == s.speed {
                 if s.effect == .flashing, a.flashColor != s.flashColor { try d.setFlashColor(s.flashColor) }

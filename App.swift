@@ -18,16 +18,16 @@ struct RearLightSection: View {
         })
     }
 
-    private func brightness(_ key: WritableKeyPath<LightState, Int>) -> some View {
+    private func slider(_ title: String, _ icon: String, _ key: WritableKeyPath<LightState, Int>, from: Double = 0) -> some View {
         let value = light.state[keyPath: key]
         return LabeledContent {
             HStack {
                 Slider(value: Binding(get: { Double(value) }, set: { v in light.update { $0[keyPath: key] = Int(v.rounded()) } }),
-                       in: 0...100) { Text("Light brightness") }
+                       in: from...100) { Text("Light \(title.lowercased())") }
                     .labelsHidden().frame(width: 240)
                 Text("\(value)").monospacedDigit().frame(width: 32, alignment: .trailing)
             }
-        } label: { RowLabel(title: "Brightness", icon: "sun.max") }
+        } label: { RowLabel(title: title, icon: icon) }
     }
 
     var body: some View {
@@ -37,13 +37,14 @@ struct RearLightSection: View {
                 Picker(selection: binding(\.mode)) {
                     Text("Effect").tag(LightMode.effect)
                     Text("Color").tag(LightMode.color)
+                    Text("Ambilight").tag(LightMode.ambilight)
                     Text("Off").tag(LightMode.off)
                 } label: { RowLabel(title: "Mode", icon: "light.strip.2") }
                     .pickerStyle(.segmented)
                 switch light.state.mode {
                 case .color:
                     ColorPicker(selection: color(\.color), supportsOpacity: false) { RowLabel(title: "Color", icon: "eyedropper") }
-                    brightness(\.colorBrightness)
+                    slider("Brightness", "sun.max", \.colorBrightness)
                 case .effect:
                     Picker(selection: binding(\.effect)) {
                         ForEach(LightEffect.allCases) { Text($0.title).tag($0) }
@@ -55,7 +56,24 @@ struct RearLightSection: View {
                         if !light.state.effect.speeds.contains(where: { $0.1 == light.state.speed }) { Text("Other").tag(light.state.speed) }
                         ForEach(light.state.effect.speeds, id: \.1) { Text($0.0).tag($0.1) }
                     } label: { RowLabel(title: "Speed", icon: "speedometer") }
-                    brightness(\.brightness)
+                    slider("Brightness", "sun.max", \.brightness)
+                case .ambilight:
+                    if light.needsScreenAccess {
+                        LabeledContent {
+                            Button("Open Settings") {
+                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+                            }
+                        } label: {
+                            Text("Allow Legion Control under Screen & System Audio Recording to use Ambilight, then reopen the app.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if let m = light.ambilightProblem {
+                        LabeledContent { Button("Try Again") { light.resumeAmbilight() } } label: { Text(m).font(.caption).foregroundStyle(.orange) }
+                    }
+                    slider("Area", "rectangle.bottomthird.inset.filled", \.ambiArea, from: 5)
+                        .help("How much of the screen counts, in percent from the bottom")
+                    slider("Speed", "speedometer", \.ambiSpeed, from: 1)
+                    slider("Brightness", "sun.max", \.ambiBrightness)
                 case .off: EmptyView()
                 }
             }
@@ -235,6 +253,7 @@ struct MenuPanel: View {
                 Picker("Rear light", selection: Binding(get: { light.state.mode }, set: { m in light.update { $0.mode = m } })) {
                     Text("Effect").tag(LightMode.effect)
                     Text("Color").tag(LightMode.color)
+                    Text("Ambilight").tag(LightMode.ambilight)
                     Text("Off").tag(LightMode.off)
                 }.pickerStyle(.segmented).labelsHidden().disabled(!light.ready)
             }
@@ -261,12 +280,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         let event = NSAppleEventManager.shared().currentAppleEvent
         let atLogin = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
-        if atLogin { light.restore() } else { showAtLaunch = true; showIfReady() }
+        if atLogin { light.restore() } else { light.resumeAmbilight(); showAtLaunch = true; showIfReady() }
         keys.start()
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [light] _ in
+            light.pause()
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [light] _ in
             light.restore()
         }
     }
+
+    func applicationWillTerminate(_ n: Notification) { light.shutDown() }
 
     /// SwiftUI only hands out its window opener inside a view, which may appear before or after launch ends.
     func setOpener(_ f: @escaping () -> Void) { opener = f; showIfReady() }
