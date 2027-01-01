@@ -18,6 +18,18 @@ struct RearLightSection: View {
         })
     }
 
+    private func brightness(_ key: WritableKeyPath<LightState, Int>) -> some View {
+        let value = light.state[keyPath: key]
+        return LabeledContent {
+            HStack {
+                Slider(value: Binding(get: { Double(value) }, set: { v in light.update { $0[keyPath: key] = Int(v.rounded()) } }),
+                       in: 0...100) { Text("Light brightness") }
+                    .labelsHidden().frame(width: 240)
+                Text("\(value)").monospacedDigit().frame(width: 32, alignment: .trailing)
+            }
+        } label: { RowLabel(title: "Brightness", icon: "sun.max") }
+    }
+
     var body: some View {
         Section("Rear light") {
             if let m = light.message { Label(m, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
@@ -31,6 +43,7 @@ struct RearLightSection: View {
                 switch light.state.mode {
                 case .color:
                     ColorPicker(selection: color, supportsOpacity: false) { RowLabel(title: "Color", icon: "eyedropper") }
+                    brightness(\.colorBrightness)
                 case .effect:
                     Picker(selection: binding(\.effect)) {
                         ForEach(LightEffect.allCases) { Text($0.title).tag($0) }
@@ -39,14 +52,7 @@ struct RearLightSection: View {
                         if !light.state.effect.speeds.contains(where: { $0.1 == light.state.speed }) { Text("Other").tag(light.state.speed) }
                         ForEach(light.state.effect.speeds, id: \.1) { Text($0.0).tag($0.1) }
                     } label: { RowLabel(title: "Speed", icon: "speedometer") }
-                    LabeledContent {
-                        HStack {
-                            Slider(value: Binding(get: { Double(light.state.brightness) },
-                                                  set: { v in light.update { $0.brightness = Int(v.rounded()) } }), in: 0...100) { Text("Light brightness") }
-                                .labelsHidden().frame(width: 240)
-                            Text("\(light.state.brightness)").monospacedDigit().frame(width: 32, alignment: .trailing)
-                        }
-                    } label: { RowLabel(title: "Brightness", icon: "sun.max") }
+                    brightness(\.brightness)
                 case .off: EmptyView()
                 }
             }

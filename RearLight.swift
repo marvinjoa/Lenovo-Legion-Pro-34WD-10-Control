@@ -65,7 +65,18 @@ final class LampStrip {
     func release() throws { try set(reports.control, [1]) }
 }
 
-struct RGB: Equatable { var red: UInt8, green: UInt8, blue: UInt8 }
+struct RGB: Equatable {
+    var red: UInt8, green: UInt8, blue: UInt8
+
+    /// The color at a brightness of 0-100. Above 0, every channel in use stays lit, so dim colors don't vanish.
+    func dimmed(to percent: Int) -> RGB {
+        func scale(_ v: UInt8) -> UInt8 {
+            guard v > 0, percent > 0 else { return 0 }
+            return UInt8(max(1, (Int(v) * min(percent, 100) + 50) / 100))
+        }
+        return RGB(red: scale(red), green: scale(green), blue: scale(blue))
+    }
+}
 
 /// Effects built into the monitor. Raw values are what it expects for feature 0x1D.
 enum LightEffect: Int, CaseIterable, Identifiable {
@@ -80,29 +91,47 @@ enum LightEffect: Int, CaseIterable, Identifiable {
         case .starrySky: return "Starry Sky"
         }
     }
-    /// Larger values mean a longer cycle. Breathing takes seconds; the others take steps, and
-    /// step 0 leaves Flashing and Starry Sky dark, so it is not offered for them.
+    /// Breathing takes seconds per cycle; the others take steps. The direction differs per effect and was
+    /// checked by eye: for Marquee and Flashing a larger step is faster, for the others it is slower.
+    /// Step 0 leaves Flashing and Starry Sky dark, so it is not offered for them.
     var speeds: [(String, Int)] {
         switch self {
         case .breathing: return [("Fast", 3), ("Medium", 10), ("Slow", 20)]
-        case .marquee: return [("Fast", 0), ("Medium", 1), ("Slow", 2)]
+        case .marquee: return [("Fast", 2), ("Medium", 1), ("Slow", 0)]
         case .rainbowWave: return [("Fast", 1), ("Medium", 2), ("Slow", 3)]  // measured; 0 is raised to 1
-        case .flashing, .starrySky: return [("Fast", 1), ("Slow", 2)]
+        case .flashing: return [("Fast", 2), ("Slow", 1)]
+        case .starrySky: return [("Fast", 1), ("Slow", 2)]
         }
     }
 }
 
 extension LampStrip {
-    /// The monitor disconnects the light's USB controller while its own light setting is off.
-    /// Starting an effect over the video cable brings the controller back within seconds.
-    static func awake(_ d: DDC) throws -> LampStrip {
-        if let s = try? LampStrip() { return s }
-        try d.setLightEffect(.starrySky, speed: 2, brightness: 100)
+    /// Runs `body` once the light's USB controller answers. The monitor disconnects the controller while
+    /// its own light setting is off, and briefly after every effect change. If the light is off, `wake`
+    /// is started to bring the controller back; an effect that is already running is never replaced.
+    static func whenAwake(_ d: DDC, wake: (effect: LightEffect, speed: Int, brightness: Int) = (.breathing, 10, 100),
+                          _ body: (LampStrip) throws -> Void) throws {
+        if let s = try? LampStrip(), (try? body(s)) != nil { return }
+        if try d.readFeature(0x1D) == 0 { try d.setLightEffect(wake.effect, speed: wake.speed, brightness: wake.brightness) }
+        var last: Error = DDCError("The rear light did not wake up. Check the monitor's USB connection.")
         for _ in 0..<16 {
             usleep(500_000)
-            if let s = try? LampStrip(), (try? s.lampCount()) != nil { return s }
+            do { try body(LampStrip()); return } catch { last = error }
         }
-        throw DDCError("The rear light did not wake up. Check the monitor's USB connection.")
+        throw last
+    }
+
+    /// Ends a fixed color and starts an effect. Once released, the strip flashes white even though the
+    /// monitor still reports the old effect, so the effect must be set again after the release. Passing
+    /// through another effect makes sure the monitor sees a change.
+    static func startEffect(_ d: DDC, _ e: LightEffect, speed: Int, brightness: Int) throws {
+        if try d.readFeature(0x1D) != 0 {
+            try whenAwake(d) { try $0.release() }
+            usleep(300_000)
+            try d.writeFeature(0x1D, (e == .breathing ? LightEffect.marquee : .breathing).rawValue)
+            usleep(300_000)
+        }
+        try d.setLightEffect(e, speed: speed, brightness: brightness)
     }
 }
 
@@ -119,6 +148,18 @@ extension DDC {
             try writeFeature(Feature.colorMode, 2)
             for channel in [0x11D, 0x21D, 0x31D] { try writeFeature(channel, 0xFF00) }
             try writeFeature(Feature.effect, LightEffect.breathing.rawValue)
+        }
+        // Checked on video: Starry Sky only appears when it follows Breathing. Started from off the strip
+        // stays dark, and after other effects it keeps showing the old one, though 6 is reported each time.
+        // It also reads its speed only when it starts, so the speed goes first and a new speed restarts it.
+        if e == .starrySky {
+            let old = try lightEffect()
+            if old.effect != e || old.speed != speed {
+                try writeFeature(Feature.effect, LightEffect.breathing.rawValue)
+                try writeFeature(Feature.speed, speed)
+                try setLightBrightness(brightness)
+                usleep(old.effect == nil ? 3_000_000 : 500_000)  // from off, the strip needs time to start
+            }
         }
         // Other apps that control the light don't share our lock, so a command can get lost.
         for _ in 0..<3 {

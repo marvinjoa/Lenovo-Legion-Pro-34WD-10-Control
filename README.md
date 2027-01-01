@@ -4,7 +4,7 @@ A menu bar app and command-line tool for controlling the **Lenovo Legion Pro 34W
 
 - Brightness, contrast, volume, gamma, color presets and RGB levels
 - HDR mode, game mode, dynamic contrast, aspect ratio and input
-- Rear light: built-in effects, any fixed color, or off
+- Rear light: built-in effects, any fixed color with its own brightness, or off
 - The keyboard's volume, mute and brightness keys control the monitor
 
 This is an unofficial project, not affiliated with Lenovo. Use it at your own risk.
@@ -37,6 +37,7 @@ The app sees all key presses in order to recognise the volume and brightness key
 ./legionctl set brightness 70
 ./legionctl set volume -5
 ./legionctl light color blue
+./legionctl light color ff8800 40
 ./legionctl light effect rainbow-wave fast
 ./legionctl help
 ```

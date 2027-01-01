@@ -135,6 +135,7 @@ enum LightMode: String { case effect, color, off }
 struct LightState: Equatable {
     var mode = LightMode.effect
     var color = RGB(red: 255, green: 255, blue: 255)
+    var colorBrightness = 100
     var effect = LightEffect.starrySky
     var speed = 2
     var brightness = 100
@@ -151,6 +152,7 @@ final class RearLight: ObservableObject {
     private var applied: LightState?      // queue only
     private var sending = false           // main only
     private var edit = 0                  // main only
+    private var effectKnown = false       // main only; false until an effect was saved or read once
 
     init() {
         var s = LightState()
@@ -159,7 +161,25 @@ final class RearLight: ObservableObject {
         if let c = d.object(forKey: "lightColor") as? Int {
             s.color = RGB(red: UInt8(c >> 16 & 0xFF), green: UInt8(c >> 8 & 0xFF), blue: UInt8(c & 0xFF))
         }
+        if let b = d.object(forKey: "lightColorBrightness") as? Int { s.colorBrightness = min(max(b, 0), 100) }
+        if let e = LightEffect(rawValue: d.integer(forKey: "lightEffect")) {
+            s.effect = e
+            s.speed = d.integer(forKey: "lightSpeed")
+            s.brightness = min(max(d.integer(forKey: "lightBrightness"), 0), 100)
+            effectKnown = true
+        }
         state = s
+    }
+
+    private func save() {
+        let d = UserDefaults.standard, s = state
+        d.set(s.mode.rawValue, forKey: "lightMode")
+        d.set(Int(s.color.red) << 16 | Int(s.color.green) << 8 | Int(s.color.blue), forKey: "lightColor")
+        d.set(s.colorBrightness, forKey: "lightColorBrightness")
+        guard effectKnown else { return }
+        d.set(s.effect.rawValue, forKey: "lightEffect")
+        d.set(s.speed, forKey: "lightSpeed")
+        d.set(s.brightness, forKey: "lightBrightness")
     }
 
     func refresh() {
@@ -172,9 +192,14 @@ final class RearLight: ObservableObject {
                 guard self.edit == before else { return }
                 switch result {
                 case .success(let r):
-                    if let e = r.effect { self.state.effect = e } else { self.state.mode = .off }
-                    self.state.speed = r.speed
-                    self.state.brightness = min(r.brightness, 100)
+                    // While a color or off covers the effect, keep the one chosen here.
+                    if let e = r.effect, self.state.mode == .effect || !self.effectKnown {
+                        self.state.effect = e
+                        self.state.speed = r.speed
+                        self.state.brightness = min(r.brightness, 100)
+                        self.effectKnown = true
+                        self.save()
+                    } else if r.effect == nil { self.state.mode = .off }
                     self.ready = true
                     self.message = nil
                 case .failure(let e): self.ready = false; self.message = "\(e)"
@@ -190,8 +215,8 @@ final class RearLight: ObservableObject {
         guard s != state else { return }
         state = s
         edit += 1
-        UserDefaults.standard.set(s.mode.rawValue, forKey: "lightMode")
-        UserDefaults.standard.set(Int(s.color.red) << 16 | Int(s.color.green) << 8 | Int(s.color.blue), forKey: "lightColor")
+        if ready { effectKnown = true }
+        save()
         if !sending { send() }
     }
 
@@ -221,16 +246,18 @@ final class RearLight: ObservableObject {
     private func apply(_ s: LightState) throws {
         let d = try DDC(vendor: legionVendor, product: legionProduct)
         switch s.mode {
-        case .color: try LampStrip.awake(d).paint(s.color)
+        case .color:
+            try LampStrip.whenAwake(d, wake: (s.effect, s.speed, s.brightness)) { try $0.paint(s.color.dimmed(to: s.colorBrightness)) }
         case .off:
             if let strip = try? LampStrip() { try strip.paint(RGB(red: 0, green: 0, blue: 0)) }
             else if try d.lightEffect().effect != nil { _ = try LampStrip() }  // on but unreachable: report it
         case .effect:
             if let a = applied, a.mode == .effect, a.effect == s.effect, a.speed == s.speed {
                 try d.setLightBrightness(s.brightness)
-            } else {
+            } else if applied?.mode == .effect {
                 try d.setLightEffect(s.effect, speed: s.speed, brightness: s.brightness)
-                try LampStrip.awake(d).release()
+            } else {
+                try LampStrip.startEffect(d, s.effect, speed: s.speed, brightness: s.brightness)
             }
         }
     }
