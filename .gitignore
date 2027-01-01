@@ -1,0 +1,5 @@
+.DS_Store
+.build/
+.legionctl.new
+/legionctl
+/Legion Control.app/

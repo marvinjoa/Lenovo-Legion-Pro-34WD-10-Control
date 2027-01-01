@@ -1,0 +1,237 @@
+import SwiftUI
+
+/// Owns the monitor connection. All traffic runs on one serial queue, and slider
+/// drags are merged so the monitor only gets the newest value.
+final class Monitor: ObservableObject {
+    @Published private(set) var values: [UInt8: VCPValue] = [:]
+    @Published private(set) var message: String?
+    @Published private(set) var loading = false
+
+    private let queue = DispatchQueue(label: "legion.ddc", qos: .userInitiated)
+    private var ddc: DDC?                         // queue only
+    private var pending: [UInt8: Int] = [:]       // main only
+    private var edits: [UInt8: Int] = [:]         // main only; detects edits made during a read
+    private var sending = false                   // main only
+    private var synced: [UInt8: Date] = [:]       // main only; when each value was last known to be right
+    private var waiting: [UInt8: [(VCPValue) -> Void]] = [:]  // main only
+
+    private func connection() throws -> DDC {
+        if let d = ddc { return d }
+        let d = try DDC(vendor: legionVendor, product: legionProduct)
+        ddc = d
+        return d
+    }
+
+    func refresh() {
+        guard !loading else { return }
+        loading = true
+        let before = edits
+        queue.async {
+            var read: [UInt8: VCPValue] = [:]
+            var failure: String?
+            self.ddc = nil                        // reconnect, in case the cable or input changed
+            do {
+                let d = try self.connection()
+                for s in settings where s.name != "menu" {
+                    do { read[s.code] = try d.read(s.code) } catch { failure = "Couldn't read \(s.name). \(error)" }
+                }
+            } catch { failure = "\(error)" }
+            DispatchQueue.main.async {
+                self.loading = false
+                for s in settings where self.edits[s.code] == before[s.code] { self.values[s.code] = read[s.code]; self.synced[s.code] = Date() }
+                self.message = failure
+            }
+        }
+    }
+
+    func set(_ s: Setting, _ value: Int) {
+        guard let old = values[s.code], old.current != value else { return }
+        values[s.code] = VCPValue(current: value, maximum: old.maximum, momentary: false)
+        edits[s.code, default: 0] += 1
+        synced[s.code] = Date()
+        pending[s.code] = value
+        if !sending { sendNext() }
+    }
+
+    /// Runs the action with a current value. The monitor's own menu may have changed it, so
+    /// anything older than a few seconds is read again first.
+    private func withCurrent(_ s: Setting, _ action: @escaping (VCPValue) -> Void) {
+        if waiting[s.code] == nil, let v = values[s.code], let t = synced[s.code], Date().timeIntervalSince(t) < 5 { return action(v) }
+        waiting[s.code, default: []].append(action)
+        guard waiting[s.code]!.count == 1 else { return }
+        queue.async {
+            var value: VCPValue?, failure: String?
+            for _ in 0..<2 where value == nil {   // the second try reconnects
+                do { value = try self.connection().read(s.code) } catch { self.ddc = nil; failure = "\(error)" }
+            }
+            DispatchQueue.main.async {
+                let actions = self.waiting.removeValue(forKey: s.code) ?? []
+                guard let v = value else { self.message = failure ?? "Couldn't read \(s.name)."; return }
+                self.values[s.code] = v
+                self.synced[s.code] = Date()
+                for a in actions { a(self.values[s.code] ?? v) }
+            }
+        }
+    }
+
+    func nudge(_ name: String, by delta: Int, done: @escaping (Setting, VCPValue) -> Void) {
+        let s = settings.first { $0.name == name }!
+        withCurrent(s) { v in
+            let n = min(max(v.current + delta, 0), v.maximum)
+            self.set(s, n)
+            done(s, VCPValue(current: n, maximum: v.maximum, momentary: false))
+        }
+    }
+
+    /// The monitor has no mute command, so this remembers the volume and sets it to 0.
+    func toggleMute(done: @escaping (Setting, VCPValue) -> Void) {
+        let s = settings.first { $0.name == "volume" }!
+        withCurrent(s) { v in
+            if v.current > 0 { UserDefaults.standard.set(v.current, forKey: "mutedVolume") }
+            let saved = UserDefaults.standard.integer(forKey: "mutedVolume")
+            let n = v.current > 0 ? 0 : min(saved > 0 ? saved : 10, v.maximum)
+            self.set(s, n)
+            done(s, VCPValue(current: n, maximum: v.maximum, momentary: false))
+        }
+    }
+
+    private func sendNext() {
+        guard let (code, value) = pending.first, let s = settings.first(where: { $0.code == code })
+        else { sending = false; return }
+        sending = true
+        pending[code] = nil
+        let edit = edits[code]
+        queue.async {
+            var failure: String?
+            var actual: VCPValue?
+            do {
+                let d = try self.connection()
+                try d.write(code, value)
+                if s.name != "input" { actual = try d.read(code) }
+            } catch { failure = "Couldn't change \(s.name). \(error)"; self.ddc = nil }
+            DispatchQueue.main.async {
+                // Ignore the read-back if the user has moved the control since.
+                if self.edits[code] == edit {
+                    if let a = actual {
+                        let wanted = VCPValue(current: value, maximum: a.maximum, momentary: false)
+                        if display(s, a) != display(s, wanted) {
+                            failure = "The monitor didn't accept the \(s.name) change. Its picture mode or HDR may lock it."
+                        }
+                        self.values[code] = a
+                    }
+                    self.message = failure
+                    if failure != nil && actual == nil { self.values[code] = nil }
+                }
+                self.sendNext()
+                // These modes can change other picture values.
+                if ["color", "hdr", "game-mode", "dynamic-contrast"].contains(s.name) && failure == nil { self.refresh() }
+            }
+        }
+    }
+}
+
+enum LightMode: String { case effect, color, off }
+
+struct LightState: Equatable {
+    var mode = LightMode.effect
+    var color = RGB(red: 255, green: 255, blue: 255)
+    var effect = LightEffect.starrySky
+    var speed = 2
+    var brightness = 100
+}
+
+/// Controls the rear light. Only the newest state is sent while the user drags. The monitor can't
+/// report a fixed color, so the last mode and color are remembered here.
+final class RearLight: ObservableObject {
+    @Published private(set) var state: LightState
+    @Published private(set) var message: String?
+    @Published private(set) var ready = false
+
+    private let queue = DispatchQueue(label: "legion.light", qos: .userInitiated)
+    private var applied: LightState?      // queue only
+    private var sending = false           // main only
+    private var edit = 0                  // main only
+
+    init() {
+        var s = LightState()
+        let d = UserDefaults.standard
+        if let m = LightMode(rawValue: d.string(forKey: "lightMode") ?? "") { s.mode = m }
+        if let c = d.object(forKey: "lightColor") as? Int {
+            s.color = RGB(red: UInt8(c >> 16 & 0xFF), green: UInt8(c >> 8 & 0xFF), blue: UInt8(c & 0xFF))
+        }
+        state = s
+    }
+
+    func refresh() {
+        let before = edit
+        queue.async {
+            let result = Result { () throws -> (effect: LightEffect?, speed: Int, brightness: Int) in
+                return try DDC(vendor: legionVendor, product: legionProduct).lightEffect()
+            }
+            DispatchQueue.main.async {
+                guard self.edit == before else { return }
+                switch result {
+                case .success(let r):
+                    if let e = r.effect { self.state.effect = e } else { self.state.mode = .off }
+                    self.state.speed = r.speed
+                    self.state.brightness = min(r.brightness, 100)
+                    self.ready = true
+                    self.message = nil
+                case .failure(let e): self.ready = false; self.message = "\(e)"
+                }
+            }
+        }
+    }
+
+    func update(_ change: (inout LightState) -> Void) {
+        var s = state
+        change(&s)
+        if !s.effect.speeds.contains(where: { $0.1 == s.speed }) { s.speed = s.effect.speeds[s.effect.speeds.count / 2].1 }
+        guard s != state else { return }
+        state = s
+        edit += 1
+        UserDefaults.standard.set(s.mode.rawValue, forKey: "lightMode")
+        UserDefaults.standard.set(Int(s.color.red) << 16 | Int(s.color.green) << 8 | Int(s.color.blue), forKey: "lightColor")
+        if !sending { send() }
+    }
+
+    /// The light falls back to its effect when the monitor sleeps; restore a fixed color or off.
+    func restore() {
+        guard state.mode != .effect else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            self.queue.async { self.applied = nil }
+            if !self.sending && self.state.mode != .effect { self.send() }
+        }
+    }
+
+    private func send() {
+        sending = true
+        let s = state
+        queue.async {
+            var failure: String?
+            do { try self.apply(s); self.applied = s } catch { failure = "\(error)"; self.applied = nil }
+            DispatchQueue.main.async {
+                self.sending = false
+                self.message = failure
+                if self.state != s { self.send() }
+            }
+        }
+    }
+
+    private func apply(_ s: LightState) throws {
+        let d = try DDC(vendor: legionVendor, product: legionProduct)
+        switch s.mode {
+        case .color: try LampStrip.awake(d).paint(s.color)
+        case .off:
+            if let strip = try? LampStrip() { try strip.paint(RGB(red: 0, green: 0, blue: 0)) }
+            else if try d.lightEffect().effect != nil { _ = try LampStrip() }  // on but unreachable: report it
+        case .effect:
+            if let a = applied, a.mode == .effect, a.effect == s.effect, a.speed == s.speed {
+                try d.setLightBrightness(s.brightness)
+            } else {
+                try d.setLightEffect(s.effect, speed: s.speed, brightness: s.brightness)
+                try LampStrip.awake(d).release()
+            }
+        }
+    }
+}

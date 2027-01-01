@@ -1,0 +1,135 @@
+import Foundation
+import IOKit
+
+/// The monitor's rear light strip, driven over USB with the standard HID LampArray protocol.
+/// Based on https://github.com/ondrejbohac/mac-dynamic-lighting (MIT, see ThirdParty).
+final class LampStrip {
+    private let location: UInt32
+    private let interface: UInt16
+    private let reports: LampArrayReports
+
+    /// Only looks at the Legion monitor (17ef:a5b5); no other USB device is contacted.
+    init() throws {
+        var iter = io_iterator_t()
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostInterface"), &iter) == KERN_SUCCESS
+        else { throw DDCError("Could not search USB devices.") }
+        defer { IOObjectRelease(iter) }
+        var match: (UInt32, UInt16, LampArrayReports)?
+        while case let intf = IOIteratorNext(iter), intf != 0 {
+            defer { IOObjectRelease(intf) }
+            func number(_ key: String) -> Int? {
+                IORegistryEntrySearchCFProperty(intf, kIOServicePlane, key as CFString, kCFAllocatorDefault,
+                                                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)) as? Int
+            }
+            guard match == nil, number("idVendor") == 0x17EF, number("idProduct") == 0xA5B5,
+                  number("bInterfaceClass") == 3, let n = number("bInterfaceNumber"), let loc = number("locationID") else { continue }
+            let l = UInt32(truncatingIfNeeded: loc), i = UInt16(n)
+            if let d = try? Self.transfer(l, 0x81, 0x06, 0x2200, i, [UInt8](repeating: 0, count: 4096)),
+               let r = LampArrayReports(descriptor: d) { match = (l, i, r) }
+        }
+        guard let m = match else { throw DDCError("Rear light not found over USB. It may be switched off in the monitor's menu.") }
+        (location, interface, reports) = m
+    }
+
+    private static func transfer(_ location: UInt32, _ type: UInt8, _ request: UInt8, _ value: UInt16,
+                                 _ interface: UInt16, _ data: [UInt8]) throws -> [UInt8] {
+        var buf = data, done: UInt32 = 0
+        let kr = buf.withUnsafeMutableBytes {
+            usb_control_transfer(location, type, request, value, interface, $0.baseAddress, UInt16($0.count), 1000, &done)
+        }
+        guard kr == 0 else { throw DDCError(String(format: "Rear light USB error (0x%08x)", UInt32(bitPattern: kr))) }
+        return Array(buf.prefix(Int(done)))
+    }
+
+    private func get(_ id: UInt8) throws -> [UInt8] {
+        try Self.transfer(location, 0xA1, 0x01, 0x0300 | UInt16(id), interface, [UInt8](repeating: 0, count: 64))
+    }
+    private func set(_ id: UInt8, _ payload: [UInt8]) throws {
+        _ = try Self.transfer(location, 0x21, 0x09, 0x0300 | UInt16(id), interface, [id] + payload)
+    }
+
+    func lampCount() throws -> Int {
+        let r = try get(reports.attributes)
+        guard r.count >= 3, r[1] != 0 || r[2] != 0 else { throw DDCError("Unexpected reply from the rear light.") }
+        return Int(r[1]) | Int(r[2]) << 8
+    }
+
+    /// Takes the lamps over from the monitor and paints them one color.
+    func paint(_ c: RGB) throws {
+        let last = try lampCount() - 1
+        try set(reports.control, [0])
+        try set(reports.rangeUpdate, [1, 0, 0, UInt8(last & 0xFF), UInt8(last >> 8), c.red, c.green, c.blue, 0xFF])
+    }
+
+    /// Hands the lamps back to the monitor's built-in effects.
+    func release() throws { try set(reports.control, [1]) }
+}
+
+struct RGB: Equatable { var red: UInt8, green: UInt8, blue: UInt8 }
+
+/// Effects built into the monitor. Raw values are what it expects for feature 0x1D.
+enum LightEffect: Int, CaseIterable, Identifiable {
+    case breathing = 1, flashing = 2, marquee = 3, rainbowWave = 4, starrySky = 6
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .breathing: return "Breathing"
+        case .flashing: return "Flashing"
+        case .marquee: return "Marquee"
+        case .rainbowWave: return "Rainbow Wave"
+        case .starrySky: return "Starry Sky"
+        }
+    }
+    /// Larger values mean a longer cycle. Breathing takes seconds; the others take steps, and
+    /// step 0 leaves Flashing and Starry Sky dark, so it is not offered for them.
+    var speeds: [(String, Int)] {
+        switch self {
+        case .breathing: return [("Fast", 3), ("Medium", 10), ("Slow", 20)]
+        case .marquee: return [("Fast", 0), ("Medium", 1), ("Slow", 2)]
+        case .rainbowWave: return [("Fast", 1), ("Medium", 2), ("Slow", 3)]  // measured; 0 is raised to 1
+        case .flashing, .starrySky: return [("Fast", 1), ("Slow", 2)]
+        }
+    }
+}
+
+extension LampStrip {
+    /// The monitor disconnects the light's USB controller while its own light setting is off.
+    /// Starting an effect over the video cable brings the controller back within seconds.
+    static func awake(_ d: DDC) throws -> LampStrip {
+        if let s = try? LampStrip() { return s }
+        try d.setLightEffect(.starrySky, speed: 2, brightness: 100)
+        for _ in 0..<16 {
+            usleep(500_000)
+            if let s = try? LampStrip(), (try? s.lampCount()) != nil { return s }
+        }
+        throw DDCError("The rear light did not wake up. Check the monitor's USB connection.")
+    }
+}
+
+extension DDC {
+    private enum Feature { static let effect = 0x1D, colorMode = 0x41D, speed = 0x51D, brightness = 0x61D }
+
+    /// The stored effect, or nil when the built-in effect is off or unknown.
+    func lightEffect() throws -> (effect: LightEffect?, speed: Int, brightness: Int) {
+        (LightEffect(rawValue: try readFeature(Feature.effect)), try readFeature(Feature.speed), try readFeature(Feature.brightness))
+    }
+
+    func setLightEffect(_ e: LightEffect, speed: Int, brightness: Int) throws {
+        if e == .flashing {  // stays dark unless its color is initialised this way
+            try writeFeature(Feature.colorMode, 2)
+            for channel in [0x11D, 0x21D, 0x31D] { try writeFeature(channel, 0xFF00) }
+            try writeFeature(Feature.effect, LightEffect.breathing.rawValue)
+        }
+        // Other apps that control the light don't share our lock, so a command can get lost.
+        for _ in 0..<3 {
+            try writeFeature(Feature.effect, e.rawValue)
+            try writeFeature(Feature.speed, speed)
+            try setLightBrightness(brightness)
+            if try lightEffect() == (e, speed, brightness) { return }
+            usleep(500_000)
+        }
+        throw DDCError("The monitor did not accept the light effect. Quit other apps that control the light and try again.")
+    }
+
+    func setLightBrightness(_ n: Int) throws { try writeFeature(Feature.brightness, n) }
+}
