@@ -9,7 +9,8 @@ shared="DDC.swift Settings.swift RearLight.swift $lib/LampArrayReports.swift -im
 swiftc -O -target arm64-apple-macos15.0 $shared main.swift -o .legionctl.new &
 cli=$!
 app=".build/Legion Control.app"
-rm -rf .build && mkdir -p "$app/Contents/MacOS"
+rm -rf .build && mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp AppIcon.icns "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -17,6 +18,7 @@ cat > "$app/Contents/Info.plist" <<'P'
 <key>CFBundleName</key><string>Legion Control</string>
 <key>CFBundleIdentifier</key><string>local.legion-control</string>
 <key>CFBundleExecutable</key><string>LegionControl</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>CFBundleVersion</key><string>1</string>
