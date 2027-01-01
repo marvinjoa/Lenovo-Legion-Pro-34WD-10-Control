@@ -134,7 +134,8 @@ enum LightMode: String { case effect, color, off }
 
 struct LightState: Equatable {
     var mode = LightMode.effect
-    var color = RGB(red: 255, green: 255, blue: 255)
+    var color = RGB.white
+    var flashColor = RGB.white
     var colorBrightness = 100
     var effect = LightEffect.starrySky
     var speed = 2
@@ -158,9 +159,8 @@ final class RearLight: ObservableObject {
         var s = LightState()
         let d = UserDefaults.standard
         if let m = LightMode(rawValue: d.string(forKey: "lightMode") ?? "") { s.mode = m }
-        if let c = d.object(forKey: "lightColor") as? Int {
-            s.color = RGB(red: UInt8(c >> 16 & 0xFF), green: UInt8(c >> 8 & 0xFF), blue: UInt8(c & 0xFF))
-        }
+        if let c = d.object(forKey: "lightColor") as? Int { s.color = RGB(code: c) }
+        if let c = d.object(forKey: "lightFlashColor") as? Int { s.flashColor = RGB(code: c) }
         if let b = d.object(forKey: "lightColorBrightness") as? Int { s.colorBrightness = min(max(b, 0), 100) }
         if let e = LightEffect(rawValue: d.integer(forKey: "lightEffect")) {
             s.effect = e
@@ -174,7 +174,8 @@ final class RearLight: ObservableObject {
     private func save() {
         let d = UserDefaults.standard, s = state
         d.set(s.mode.rawValue, forKey: "lightMode")
-        d.set(Int(s.color.red) << 16 | Int(s.color.green) << 8 | Int(s.color.blue), forKey: "lightColor")
+        d.set(s.color.code, forKey: "lightColor")
+        d.set(s.flashColor.code, forKey: "lightFlashColor")
         d.set(s.colorBrightness, forKey: "lightColorBrightness")
         guard effectKnown else { return }
         d.set(s.effect.rawValue, forKey: "lightEffect")
@@ -211,6 +212,9 @@ final class RearLight: ObservableObject {
     func update(_ change: (inout LightState) -> Void) {
         var s = state
         change(&s)
+        // The same number can mean fast for one effect and slow for another, so keep the speed by name.
+        if s.effect != state.effect, let name = state.effect.speeds.first(where: { $0.1 == state.speed })?.0,
+           let same = s.effect.speeds.first(where: { $0.0 == name }) { s.speed = same.1 }
         if !s.effect.speeds.contains(where: { $0.1 == s.speed }) { s.speed = s.effect.speeds[s.effect.speeds.count / 2].1 }
         guard s != state else { return }
         state = s
@@ -253,11 +257,12 @@ final class RearLight: ObservableObject {
             else if try d.lightEffect().effect != nil { _ = try LampStrip() }  // on but unreachable: report it
         case .effect:
             if let a = applied, a.mode == .effect, a.effect == s.effect, a.speed == s.speed {
-                try d.setLightBrightness(s.brightness)
+                if s.effect == .flashing, a.flashColor != s.flashColor { try d.setFlashColor(s.flashColor) }
+                if a.brightness != s.brightness { try d.setLightBrightness(s.brightness) }
             } else if applied?.mode == .effect {
-                try d.setLightEffect(s.effect, speed: s.speed, brightness: s.brightness)
+                try d.setLightEffect(s.effect, speed: s.speed, brightness: s.brightness, flashColor: s.flashColor)
             } else {
-                try LampStrip.startEffect(d, s.effect, speed: s.speed, brightness: s.brightness)
+                try LampStrip.startEffect(d, s.effect, speed: s.speed, brightness: s.brightness, flashColor: s.flashColor)
             }
         }
     }

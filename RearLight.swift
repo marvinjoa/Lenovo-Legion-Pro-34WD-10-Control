@@ -67,6 +67,12 @@ final class LampStrip {
 
 struct RGB: Equatable {
     var red: UInt8, green: UInt8, blue: UInt8
+    static let white = RGB(red: 255, green: 255, blue: 255)
+
+    /// As one number, 0xRRGGBB.
+    var code: Int { Int(red) << 16 | Int(green) << 8 | Int(blue) }
+    init(red: UInt8, green: UInt8, blue: UInt8) { (self.red, self.green, self.blue) = (red, green, blue) }
+    init(code: Int) { self.init(red: UInt8(code >> 16 & 0xFF), green: UInt8(code >> 8 & 0xFF), blue: UInt8(code & 0xFF)) }
 
     /// The color at a brightness of 0-100. Above 0, every channel in use stays lit, so dim colors don't vanish.
     func dimmed(to percent: Int) -> RGB {
@@ -124,29 +130,35 @@ extension LampStrip {
     /// Ends a fixed color and starts an effect. Once released, the strip flashes white even though the
     /// monitor still reports the old effect, so the effect must be set again after the release. Passing
     /// through another effect makes sure the monitor sees a change.
-    static func startEffect(_ d: DDC, _ e: LightEffect, speed: Int, brightness: Int) throws {
+    static func startEffect(_ d: DDC, _ e: LightEffect, speed: Int, brightness: Int, flashColor: RGB = .white) throws {
         if try d.readFeature(0x1D) != 0 {
             try whenAwake(d) { try $0.release() }
             usleep(300_000)
             try d.writeFeature(0x1D, (e == .breathing ? LightEffect.marquee : .breathing).rawValue)
             usleep(300_000)
         }
-        try d.setLightEffect(e, speed: speed, brightness: brightness)
+        try d.setLightEffect(e, speed: speed, brightness: brightness, flashColor: flashColor)
     }
 }
 
 extension DDC {
-    private enum Feature { static let effect = 0x1D, colorMode = 0x41D, speed = 0x51D, brightness = 0x61D }
+    private enum Feature { static let effect = 0x1D, red = 0x11D, green = 0x21D, blue = 0x31D, colorMode = 0x41D, speed = 0x51D, brightness = 0x61D }
 
     /// The stored effect, or nil when the built-in effect is off or unknown.
     func lightEffect() throws -> (effect: LightEffect?, speed: Int, brightness: Int) {
         (LightEffect(rawValue: try readFeature(Feature.effect)), try readFeature(Feature.speed), try readFeature(Feature.brightness))
     }
 
-    func setLightEffect(_ e: LightEffect, speed: Int, brightness: Int) throws {
+    /// The color of Flashing, the only effect that uses one. The monitor expects each channel in the
+    /// high byte, and shows a new color at once. It can't be read back reliably.
+    func setFlashColor(_ c: RGB) throws {
+        for (feature, v) in [(Feature.red, c.red), (Feature.green, c.green), (Feature.blue, c.blue)] { try writeFeature(feature, Int(v) << 8) }
+    }
+
+    func setLightEffect(_ e: LightEffect, speed: Int, brightness: Int, flashColor: RGB = .white) throws {
         if e == .flashing {  // stays dark unless its color is initialised this way
-            try writeFeature(Feature.colorMode, 2)
-            for channel in [0x11D, 0x21D, 0x31D] { try writeFeature(channel, 0xFF00) }
+            try writeFeature(Feature.colorMode, 1)  // a specified color
+            try setFlashColor(flashColor)
             try writeFeature(Feature.effect, LightEffect.breathing.rawValue)
         }
         // Checked on video: Starry Sky only appears when it follows Breathing. Started from off the strip

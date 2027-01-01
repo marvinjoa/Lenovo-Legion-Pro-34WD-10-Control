@@ -39,6 +39,7 @@ The app sees all key presses in order to recognise the volume and brightness key
 ./legionctl light color blue
 ./legionctl light color ff8800 40
 ./legionctl light effect rainbow-wave fast
+./legionctl light effect flashing slow 100 red
 ./legionctl help
 ```
 

@@ -24,6 +24,7 @@ legionctl - control the Lenovo Legion Pro 34WD-10 over DDC/CI
   legionctl light color <color> [0-100]
                                     fixed color: a name or a code like ff8800
   legionctl light effect <effect> [fast|medium|slow] [0-100]
+  legionctl light effect flashing <fast|slow> <0-100> <color>
   legionctl light off
   legionctl caps                    print the monitor's capability string
 
@@ -81,6 +82,14 @@ func set(_ d: DDC, _ s: Setting, _ text: String) throws {
     print("\(s.name): \(display(s, old)) -> \(display(s, now))")
 }
 
+func color(_ text: String) throws -> RGB {
+    let hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
+    if let c = lightColors.first(where: { $0.0 == text })?.1 { return RGB(code: Int(c)) }
+    guard hex.count == 6, hex.allSatisfy(\.isHexDigit), let c = Int(hex, radix: 16)
+    else { throw DDCError("Use a color name (see help) or a code like ff8800.") }
+    return RGB(code: c)
+}
+
 func light(_ args: [String]) throws {
     switch (args.first, args.count) {
     case (nil, _):
@@ -94,14 +103,12 @@ func light(_ args: [String]) throws {
         try LampStrip().paint(RGB(red: 0, green: 0, blue: 0))
         print("light: off")
     case ("color", 2...3):
-        let text = args[1].lowercased(), hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
-        let code = lightColors.first { $0.0 == text }?.1 ?? (hex.count == 6 && hex.allSatisfy(\.isHexDigit) ? UInt32(hex, radix: 16) : nil)
-        guard let c = code else { throw DDCError("Use a color name (see help) or a code like ff8800.") }
+        let text = args[1].lowercased(), c = try color(text)
         let brightness = args.count > 2 ? Int(args[2]) ?? -1 : 100
         guard (0...100).contains(brightness) else { throw DDCError("Light brightness must be 0-100.") }
-        try LampStrip.whenAwake(DDC(vendor: legionVendor, product: legionProduct)) { try $0.paint(RGB(red: UInt8(c >> 16), green: UInt8(c >> 8 & 0xFF), blue: UInt8(c & 0xFF)).dimmed(to: brightness)) }
+        try LampStrip.whenAwake(DDC(vendor: legionVendor, product: legionProduct)) { try $0.paint(c.dimmed(to: brightness)) }
         print("light: \(text), \(brightness)")
-    case ("effect", 2...4):
+    case ("effect", 2...5):
         guard let e = LightEffect.allCases.first(where: { slug($0) == args[1].lowercased() })
         else { throw DDCError("Effect must be one of: " + LightEffect.allCases.map(slug).joined(separator: ", ")) }
         let d = try DDC(vendor: legionVendor, product: legionProduct)
@@ -115,8 +122,10 @@ func light(_ args: [String]) throws {
             guard let b = Int(args[3]), (0...100).contains(b) else { throw DDCError("Light brightness must be 0-100.") }
             brightness = b
         }
-        try LampStrip.startEffect(d, e, speed: speed.1, brightness: brightness)
-        print("light: \(slug(e)), \(speed.0.lowercased()), \(brightness)")
+        guard args.count < 5 || e == .flashing else { throw DDCError("Only flashing uses a color.") }
+        let flash = args.count > 4 ? try color(args[4].lowercased()) : .white
+        try LampStrip.startEffect(d, e, speed: speed.1, brightness: brightness, flashColor: flash)
+        print("light: \(slug(e)), \(speed.0.lowercased()), \(brightness)" + (args.count > 4 ? ", \(args[4].lowercased())" : ""))
     default: throw DDCError("Invalid light command. Run 'legionctl help'.")
     }
 }

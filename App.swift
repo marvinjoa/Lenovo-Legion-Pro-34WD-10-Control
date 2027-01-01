@@ -7,14 +7,14 @@ struct RearLightSection: View {
     private func binding<T>(_ key: WritableKeyPath<LightState, T>) -> Binding<T> {
         Binding(get: { light.state[keyPath: key] }, set: { v in light.update { $0[keyPath: key] = v } })
     }
-    private var color: Binding<Color> {
+    private func color(_ key: WritableKeyPath<LightState, RGB>) -> Binding<Color> {
         Binding(get: {
-            let c = light.state.color
+            let c = light.state[keyPath: key]
             return Color(.sRGB, red: Double(c.red) / 255, green: Double(c.green) / 255, blue: Double(c.blue) / 255)
         }, set: { new in
             guard let c = NSColor(new).usingColorSpace(.sRGB) else { return }
-            func byte(_ x: CGFloat) -> UInt8 { UInt8((min(max(x, 0), 1) * 255).rounded()) }
-            light.update { $0.color = RGB(red: byte(c.redComponent), green: byte(c.greenComponent), blue: byte(c.blueComponent)) }
+            func byte(_ v: CGFloat) -> UInt8 { UInt8((min(max(v, 0), 1) * 255).rounded()) }
+            light.update { $0[keyPath: key] = RGB(red: byte(c.redComponent), green: byte(c.greenComponent), blue: byte(c.blueComponent)) }
         })
     }
 
@@ -42,12 +42,15 @@ struct RearLightSection: View {
                     .pickerStyle(.segmented)
                 switch light.state.mode {
                 case .color:
-                    ColorPicker(selection: color, supportsOpacity: false) { RowLabel(title: "Color", icon: "eyedropper") }
+                    ColorPicker(selection: color(\.color), supportsOpacity: false) { RowLabel(title: "Color", icon: "eyedropper") }
                     brightness(\.colorBrightness)
                 case .effect:
                     Picker(selection: binding(\.effect)) {
                         ForEach(LightEffect.allCases) { Text($0.title).tag($0) }
                     } label: { RowLabel(title: "Effect", icon: "sparkles") }
+                    if light.state.effect == .flashing {
+                        ColorPicker(selection: color(\.flashColor), supportsOpacity: false) { RowLabel(title: "Color", icon: "eyedropper") }
+                    }
                     Picker(selection: binding(\.speed)) {
                         if !light.state.effect.speeds.contains(where: { $0.1 == light.state.speed }) { Text("Other").tag(light.state.speed) }
                         ForEach(light.state.effect.speeds, id: \.1) { Text($0.0).tag($0.1) }
